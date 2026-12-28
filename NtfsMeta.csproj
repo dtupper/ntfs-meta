@@ -6,6 +6,8 @@
     <Nullable>enable</Nullable>
     <AssemblyName>ntfs-meta</AssemblyName>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- The Web SDK defaults to server GC, which keeps a heap per core. One user and one large index do not need it. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
   </PropertyGroup>
 
 </Project>
