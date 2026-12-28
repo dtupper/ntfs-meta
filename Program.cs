@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Reflection;
 using System.Text.Json;
@@ -201,6 +202,8 @@ class Args(JsonObject o)
     JsonValue? Scalar(string k, string kind) => o[k] switch { null => null, JsonValue v => v, _ => throw new ArgumentException($"{k} must be {kind}") };
     public string? StrOrNull(string k) => Scalar(k, "a string")?.ToString() is { Length: > 0 } s ? s : null;
     public string Str(string k) => StrOrNull(k) ?? "";
-    public int Int(string k, int d) => Scalar(k, "an integer") is { } v ? int.TryParse(v.ToString(), out int x) ? x : throw new ArgumentException($"{k} must be an integer") : d;
+    public int Int(string k, int d) => Scalar(k, "an integer") is not { } v ? d
+        : decimal.TryParse(v.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var x) && x == decimal.Truncate(x) && x is >= 0 and <= int.MaxValue ? (int)x
+        : throw new ArgumentException($"{k} must be an integer from 0 to {int.MaxValue}");
     public int Limit(int d) => Math.Clamp(Int("limit", d), 1, 10_000);
 }
