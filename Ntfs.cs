@@ -238,7 +238,8 @@ static class Mft
                     }
                     break;
                 case Data when a[9] == 0: // unnamed stream only; ADS are ignored
-                    if (resident) { hasData = true; size = alloc = v.Length; }
+                    // Resident data lives inside the already-counted $MFT, with no clusters of its own.
+                    if (resident) { hasData = true; size = v.Length; alloc = 0; }
                     else if (len >= 0x40 && I64(a, 0x10) == 0) // first extent carries the sizes
                     {
                         hasData = true;
