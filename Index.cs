@@ -78,7 +78,7 @@ sealed class Index(Volume vol)
     void Refresh(int i, MftRecord? r)
     {
         if (i < 0) return;
-        if (r is not { } x)
+        if (r is not { } x || !x.InUse)
         {
             if (i < nodes.Length) nodes[i] = default;
             return;
@@ -95,7 +95,7 @@ sealed class Index(Volume vol)
 
     static void Apply(Node[] nodes, int i, in MftRecord r)
     {
-        if (!r.InUse) { if (r.Base == 0) nodes[i] = default; return; }
+        if (!r.InUse) { nodes[i] = default; return; }
         if (r.Base != 0) // extension record: contributes attributes that overflowed its base record
         {
             nodes[i] = default; // clear if this slot previously held a base record
