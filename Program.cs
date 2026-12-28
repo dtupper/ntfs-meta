@@ -104,7 +104,17 @@ static class Mcp
     static readonly string Version = typeof(Mcp).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0]
         ?? typeof(Mcp).Assembly.GetName().Version?.ToString() ?? "1.0.0";
 
+    // Protocol revisions whose initialize, ping and tools messages this server speaks, newest first.
+    static readonly string[] Versions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
     public static JsonObject? Handle(string body, Tool[] tools, JsonSerializerOptions json, string instructions)
+    {
+        // JsonNode reports duplicate keys and invalid surrogates only when the value is first read.
+        try { return Dispatch(body, tools, json, instructions); }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException) { return Err(null, -32600, "Invalid Request"); }
+    }
+
+    static JsonObject? Dispatch(string body, Tool[] tools, JsonSerializerOptions json, string instructions)
     {
         JsonNode? node;
         try { node = JsonNode.Parse(body); }
@@ -112,7 +122,7 @@ static class Mcp
         if (node is not JsonObject msg) return Err(null, -32600, "Invalid Request");
 
         var id = msg["id"]?.DeepClone();
-        if (id is not (null or JsonValue)) return Err(null, -32600, "Invalid Request");
+        if (id != null && id.GetValueKind() is not (JsonValueKind.String or JsonValueKind.Number)) return Err(null, -32600, "Invalid Request");
         if (!msg.ContainsKey("method")) return msg.ContainsKey("result") || msg.ContainsKey("error") ? null : Err(id, -32600, "Invalid Request");
         if (msg["method"] is not JsonValue mv || !mv.TryGetValue(out string? method)) return Err(id, -32600, "Invalid Request");
         if (!msg.ContainsKey("id")) return null; // notification: the id key is absent (id:null is still a request)
