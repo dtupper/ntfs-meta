@@ -17,7 +17,7 @@ sealed class Index(Volume vol)
 
     readonly object gate = new();
     Node[] nodes = [];
-    List<int>?[] kids = [];
+    int[] head = [], next = [];
     long[] total = [], newest = [];
     int[] files = [];
     bool dirty, hasBuilt;
@@ -114,23 +114,58 @@ sealed class Index(Volume vol)
     void Rebuild()
     {
         int n = nodes.Length;
-        (kids, total, newest, files) = (new List<int>?[n], new long[n], new long[n], new int[n]);
+        if (head.Length != n)
+        {
+            head = new int[n];
+            next = new int[n];
+            total = new long[n];
+            newest = new long[n];
+            files = new int[n];
+        }
+        else
+        {
+            Array.Clear(total);
+            Array.Clear(newest);
+            Array.Clear(files);
+        }
+        Array.Fill(head, -1);
+        Array.Fill(next, -1);
+
         for (int i = 0; i < n; i++)
         {
             ref var x = ref nodes[i];
-            if (!x.Live || x.Name == null || i == Root || x.Parent >= n || !nodes[x.Parent].Live) continue;
-            (kids[x.Parent] ??= []).Add(i);
-            if (x.Dir) continue;
-            for (int j = i, depth = 0; depth < 256; depth++) // roll the file up into every ancestor
+            if (!x.Live || x.Name == null || i == Root || x.Parent < 0 || x.Parent >= n || !nodes[x.Parent].Live) continue;
+            next[i] = head[x.Parent];
+            head[x.Parent] = i;
+        }
+
+        if (Root < n && nodes[Root].Live)
+        {
+            var order = new List<int>(Math.Min(n, 65536)) { Root };
+            for (int k = 0; k < order.Count; k++)
+                for (int c = head[order[k]]; c >= 0; c = next[c])
+                    order.Add(c);
+
+            for (int k = order.Count - 1; k >= 0; k--)
             {
-                total[j] += x.Alloc;
-                files[j]++;
-                newest[j] = Math.Max(newest[j], x.Modified);
-                if (j == Root) break;
-                j = nodes[j].Parent;
-                if (j >= n || !nodes[j].Live) break;
+                int u = order[k];
+                ref var x = ref nodes[u];
+                if (!x.Dir)
+                {
+                    total[u] += x.Alloc;
+                    files[u]++;
+                    if (x.Modified > newest[u]) newest[u] = x.Modified;
+                }
+                if (u != Root)
+                {
+                    int p = x.Parent;
+                    total[p] += total[u];
+                    files[p] += files[u];
+                    if (newest[u] > newest[p]) newest[p] = newest[u];
+                }
             }
         }
+
         (dirty, hasBuilt, built) = (false, true, Environment.TickCount64);
     }
 
@@ -156,8 +191,8 @@ sealed class Index(Volume vol)
             capacity = Human(d.TotalSize),
             used = Human(d.TotalSize - d.TotalFreeSpace),
             free = Human(d.TotalFreeSpace),
-            indexed = Human(total[Root]),
-            files = files[Root],
+            indexed = Human(Root < total.Length ? total[Root] : 0),
+            files = Root < files.Length ? files[Root] : 0,
             dirs,
             mft_records = nodes.Length,
             journal_changes = changes,
@@ -169,7 +204,9 @@ sealed class Index(Volume vol)
     public object List(string path, int limit) => Read(() =>
     {
         int r = Resolve(path);
-        var children = kids[r] ?? [];
+        var children = new List<int>();
+        for (int c = head[r]; c >= 0; c = next[c])
+            if (nodes[c].Live && nodes[c].Name != null) children.Add(c);
         return new
         {
             path = PathOf(r),
@@ -258,6 +295,7 @@ sealed class Index(Volume vol)
 
     int Resolve(string path)
     {
+        if (Root >= head.Length) throw new ArgumentException($"Path not found: {path}");
         int cur = Root;
         foreach (var part in path.Replace('/', '\\').Split('\\', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
@@ -267,9 +305,11 @@ sealed class Index(Volume vol)
                     throw new ArgumentException($"Path is not on volume {vol.Drive}: {path}");
                 continue;
             }
-            int next = kids[cur]?.FindIndex(c => nodes[c].Live && string.Equals(nodes[c].Name, part, StringComparison.OrdinalIgnoreCase)) ?? -1;
-            if (next < 0) throw new ArgumentException($"Path not found: {path}");
-            cur = kids[cur]![next];
+            int found = -1;
+            for (int c = head[cur]; c >= 0; c = next[c])
+                if (nodes[c].Live && string.Equals(nodes[c].Name, part, StringComparison.OrdinalIgnoreCase)) { found = c; break; }
+            if (found < 0) throw new ArgumentException($"Path not found: {path}");
+            cur = found;
         }
         return cur;
     }
@@ -288,11 +328,12 @@ sealed class Index(Volume vol)
 
     IEnumerable<int> Under(int root)
     {
-        var stack = new Stack<int>([root]);
+        var stack = new Stack<int>();
+        stack.Push(root);
         while (stack.TryPop(out int i))
         {
             yield return i;
-            if (kids[i] is { } k) foreach (int c in k) stack.Push(c);
+            for (int c = head[i]; c >= 0; c = next[c]) stack.Push(c);
         }
     }
 
