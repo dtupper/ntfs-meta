@@ -167,10 +167,13 @@ static class P
 
 record Tool(string Name, string Description, Param[] Params, Func<Args, object> Run)
 {
-    /// Validates required params, then runs. Throws ArgumentException on bad input.
+    /// Validates parameter names, then runs. Throws ArgumentException on bad input.
     public object Call(JsonObject o)
     {
         var a = new Args(o);
+        foreach (var (k, _) in o)
+            if (!Params.Any(p => p.Name == k))
+                throw new ArgumentException($"Unknown parameter: {k}. {Name} accepts: {(Params.Length > 0 ? string.Join(", ", Params.Select(p => p.Name)) : "no parameters")}");
         foreach (var p in Params)
             if (p.Required && a.StrOrNull(p.Name) == null) throw new ArgumentException($"{p.Name} is required");
         return Run(a);
@@ -186,6 +189,7 @@ record Tool(string Name, string Description, Param[] Params, Func<Args, object> 
             ["type"] = "object",
             ["properties"] = new JsonObject(Params.Select(p => KeyValuePair.Create(p.Name,
                 (JsonNode?)new JsonObject { ["type"] = p.Type, ["description"] = p.Description }))),
+            ["additionalProperties"] = false,
             ["required"] = new JsonArray(Params.Where(p => p.Required).Select(p => (JsonNode)p.Name).ToArray()),
         },
     };
