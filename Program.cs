@@ -84,8 +84,10 @@ app.MapPost("/mcp", async (HttpRequest req) =>
 });
 app.MapGet("/mcp", () => Results.StatusCode(405)); // no server-initiated stream
 
+try { app.Start(); }
+catch (IOException e) { Console.Error.WriteLine($"Cannot listen on port {port}: {e.Message}"); return 1; }
 Console.WriteLine($"Serving http://127.0.0.1:{port}/api and /mcp");
-app.Run();
+app.WaitForShutdown();
 return 0;
 
 /// JSON-RPC 2.0 handling for MCP. Returns null when no reply is due (notifications and responses).
