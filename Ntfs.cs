@@ -30,14 +30,17 @@ sealed class Volume
         Drive = drive;
         h = Open();
         var boot = new byte[4096];
-        RandomAccess.Read(h, boot, 0);
+        if (RandomAccess.Read(h, boot, 0) != boot.Length) throw new IOException("Short read from NTFS boot sector");
         if (Encoding.ASCII.GetString(boot, 3, 4) != "NTFS") throw new InvalidOperationException($"{drive}: is not NTFS");
 
         int spc = boot[0x0D];
-        cluster = (long)U16(boot, 0x0B) * (spc <= 0x80 ? spc : 1 << (256 - spc));
-        sbyte c = (sbyte)boot[0x40];
-        RecordSize = c > 0 ? (int)(c * cluster) : 1 << -c;
-        if (cluster <= 0 || RecordSize is < 1024 or > 65536 || (RecordSize & (RecordSize - 1)) != 0)
+        int sector = U16(boot, 0x0B);
+        int c = (sbyte)boot[0x40];
+        if (sector is < 512 or > 4096 || (sector & (sector - 1)) != 0 || spc is > 128 and < 244 || c < -16)
+            throw new InvalidOperationException($"{drive}: has an unsupported NTFS geometry");
+        cluster = (long)sector * (spc <= 0x80 ? spc : 1 << (256 - spc));
+        RecordSize = c > 0 ? checked((int)(c * cluster)) : 1 << -c;
+        if (cluster <= 0 || (cluster & (cluster - 1)) != 0 || RecordSize is < 1024 or > 65536 || (RecordSize & (RecordSize - 1)) != 0)
             throw new InvalidOperationException($"{drive}: has an unsupported NTFS geometry");
         Reload();
     }
@@ -48,7 +51,9 @@ sealed class Volume
         // Record 0 is $MFT itself; its $DATA runs tell us where every other record lives.
         var rec = ReadRecord(0) ?? throw new InvalidOperationException("Unreadable $MFT record");
         var (r, bytes) = Mft.MftDataRuns(rec);
-        if (r.Sum(x => x.Len) * cluster < bytes) throw new InvalidOperationException("$MFT is too fragmented (needs an attribute list); not supported");
+        if (bytes < 6L * RecordSize || bytes % RecordSize != 0 || bytes / RecordSize > Array.MaxLength)
+            throw new InvalidOperationException("Invalid or unsupported $MFT size");
+        if (checked(r.Sum(x => x.Len) * cluster) < bytes) throw new InvalidOperationException("$MFT is too fragmented (needs an attribute list); not supported");
         (runs, RecordCount) = (r, bytes / RecordSize);
     }
 
@@ -59,23 +64,36 @@ sealed class Volume
     {
         var buf = new byte[4 << 20];
         long idx = 0;
+        int pending = 0;
         foreach (var (lcn, len) in runs)
         {
-            long bytes = len * cluster;
-            if (lcn < 0) { idx += bytes / RecordSize; continue; }
-            for (long pos = 0; pos < bytes && idx < RecordCount; pos += buf.Length)
+            if (idx == RecordCount) break;
+            long bytes = Math.Min(checked(len * cluster), (RecordCount - idx) * RecordSize - pending);
+            if (lcn < 0)
             {
-                int want = (int)Math.Min(buf.Length, bytes - pos);
-                int n = RandomAccess.Read(h, buf.AsSpan(0, want), lcn * cluster + pos);
+                if (pending != 0 || bytes % RecordSize != 0) throw new IOException("Partial sparse $MFT record");
+                idx += bytes / RecordSize;
+                continue;
+            }
+            for (long pos = 0; pos < bytes;)
+            {
+                int want = (int)Math.Min(buf.Length - pending, bytes - pos);
+                int n = RandomAccess.Read(h, buf.AsSpan(pending, want), checked(lcn * cluster + pos));
                 if (n != want) throw new IOException("Short read from $MFT");
-                for (int o = 0; o + RecordSize <= n && idx < RecordCount; o += RecordSize)
+                pos += n;
+                int end = pending + n, o = 0;
+                for (; o + RecordSize <= end; o += RecordSize)
                 {
                     var record = buf.AsSpan(o, RecordSize);
                     if (Mft.Fixup(record)) f((int)idx, record);
                     idx++;
                 }
+                // With small clusters a record can straddle two noncontiguous runs.
+                pending = end - o;
+                if (pending != 0) buf.AsSpan(o, pending).CopyTo(buf);
             }
         }
+        if (idx != RecordCount) throw new IOException("Incomplete $MFT run list");
     }
 
     /// Current record via the file system (cache-coherent, unlike raw reads). Null if not in use; throws on I/O errors.
@@ -239,6 +257,8 @@ static class Mft
     /// Extents (in clusters) and byte length of the unnamed $DATA attribute in a fixed-up record.
     public static (List<(long Lcn, long Len)> Runs, long Bytes) MftDataRuns(Span<byte> r)
     {
+        if (r.Length < 48 || U32(r, 0x18) < 48 || U32(r, 0x18) > r.Length) throw new InvalidOperationException("Corrupt $MFT record length");
+        r = r[..(int)U32(r, 0x18)];
         for (int off = U16(r, 0x14); off + 16 <= r.Length;)
         {
             uint type = U32(r, off);
@@ -251,18 +271,23 @@ static class Mft
 
             var runs = new List<(long, long)>();
             long lcn = 0;
-            for (int p = U16(a, 0x20); p < a.Length && a[p] != 0;)
+            int p = U16(a, 0x20);
+            if (p < 0x40 || p >= a.Length) throw new InvalidOperationException("Corrupt $MFT run offset");
+            while (p < a.Length && a[p] != 0)
             {
                 int ls = a[p] & 0xF, os = a[p] >> 4;
-                if (ls > 8 || os > 8 || p + 1 + ls + os > a.Length) throw new InvalidOperationException("Corrupt $MFT run list");
+                if (ls is 0 or > 8 || os > 8 || p + 1 + ls + os > a.Length) throw new InvalidOperationException("Corrupt $MFT run list");
                 p++;
                 long count = Le(a.Slice(p, ls), false);
+                if (count <= 0) throw new InvalidOperationException("Corrupt $MFT run length");
                 p += ls;
                 if (os == 0) { runs.Add((-1, count)); continue; } // sparse
-                lcn += Le(a.Slice(p, os), true);
+                lcn = checked(lcn + Le(a.Slice(p, os), true));
+                if (lcn < 0) throw new InvalidOperationException("Corrupt $MFT cluster number");
                 p += os;
                 runs.Add((lcn, count));
             }
+            if (p == a.Length || runs.Count == 0) throw new InvalidOperationException("Incomplete $MFT run list");
             return (runs, I64(a, 0x30));
         }
         throw new InvalidOperationException("$MFT has no $DATA attribute");
