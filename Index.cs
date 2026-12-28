@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Enumeration;
 using System.Runtime.InteropServices;
 
@@ -142,29 +143,35 @@ sealed class Index(Volume vol)
 
         if (Root < n && nodes[Root].Live)
         {
-            var order = new List<int>(Math.Min(n, 65536)) { Root };
-            for (int k = 0; k < order.Count; k++)
-                for (int c = head[order[k]]; c >= 0; c = next[c])
-                    order.Add(c);
-
-            for (int k = order.Count - 1; k >= 0; k--)
+            var order = ArrayPool<int>.Shared.Rent(n);
+            try
             {
-                int u = order[k];
-                ref var x = ref nodes[u];
-                if (!x.Dir)
+                int count = 0;
+                order[count++] = Root;
+                for (int k = 0; k < count; k++)
+                    for (int c = head[order[k]]; c >= 0; c = next[c])
+                        order[count++] = c;
+
+                for (int k = count - 1; k >= 0; k--)
                 {
-                    total[u] += x.Alloc;
-                    files[u]++;
-                    if (x.Modified > newest[u]) newest[u] = x.Modified;
-                }
-                if (u != Root)
-                {
-                    int p = x.Parent;
-                    total[p] += total[u];
-                    files[p] += files[u];
-                    if (newest[u] > newest[p]) newest[p] = newest[u];
+                    int u = order[k];
+                    ref var x = ref nodes[u];
+                    if (!x.Dir)
+                    {
+                        total[u] += x.Alloc;
+                        files[u]++;
+                        if (x.Modified > newest[u]) newest[u] = x.Modified;
+                    }
+                    if (u != Root)
+                    {
+                        int p = x.Parent;
+                        total[p] += total[u];
+                        files[p] += files[u];
+                        if (newest[u] > newest[p]) newest[p] = newest[u];
+                    }
                 }
             }
+            finally { ArrayPool<int>.Shared.Return(order); }
         }
 
         (dirty, hasBuilt, built) = (false, true, Environment.TickCount64);
