@@ -47,7 +47,6 @@ sealed class Volume
     {
         // Record 0 is $MFT itself; its $DATA runs tell us where every other record lives.
         var rec = ReadRecord(0) ?? throw new InvalidOperationException("Unreadable $MFT record");
-        if (!Mft.Fixup(rec)) throw new InvalidOperationException("Unreadable $MFT record");
         var (r, bytes) = Mft.MftDataRuns(rec);
         if (r.Sum(x => x.Len) * cluster < bytes) throw new InvalidOperationException("$MFT is too fragmented (needs an attribute list); not supported");
         (runs, RecordCount) = (r, bytes / RecordSize);
@@ -70,7 +69,11 @@ sealed class Volume
                 int n = RandomAccess.Read(h, buf.AsSpan(0, want), lcn * cluster + pos);
                 if (n != want) throw new IOException("Short read from $MFT");
                 for (int o = 0; o + RecordSize <= n && idx < RecordCount; o += RecordSize)
-                    f((int)idx++, buf.AsSpan(o, RecordSize));
+                {
+                    var record = buf.AsSpan(o, RecordSize);
+                    if (Mft.Fixup(record)) f((int)idx, record);
+                    idx++;
+                }
             }
         }
     }
@@ -84,7 +87,10 @@ sealed class Volume
         if (n < 12 || U32(o, 8) != RecordSize || n < 12 + RecordSize)
             throw new IOException("Incomplete NTFS file record");
         // NTFS returns the nearest in-use record at or below frn, so a mismatch means frn was deleted.
-        return (I64(o, 0) & M48) == frn ? o.AsSpan(12, RecordSize).ToArray() : null;
+        if ((I64(o, 0) & M48) != frn) return null;
+        var record = o.AsSpan(12, RecordSize);
+        if (!Mft.Fixup(record, fromFileSystem: true)) throw new IOException($"Invalid NTFS file record {frn}");
+        return record.ToArray();
     }
 
     public (long Id, long Next) QueryJournal()
@@ -149,24 +155,27 @@ static class Mft
     const uint StandardInfo = 0x10, AttrList = 0x20, FileName = 0x30, Data = 0x80, End = 0xFFFFFFFF;
 
     /// Validates the FILE signature and undoes the update-sequence protection on each 512-byte stride.
-    public static bool Fixup(Span<byte> r)
+    public static bool Fixup(Span<byte> r, bool fromFileSystem = false)
     {
         if (r.Length < 48 || U32(r, 0) != 0x454C4946) return false; // "FILE"
         int usa = U16(r, 4), n = U16(r, 6);
-        if (usa + 2 * n > r.Length) return false;
-        for (int i = 1; i < n && i * 512 <= r.Length; i++)
-        {
-            int p = i * 512 - 2;
-            if (r[p] == r[usa] && r[p + 1] == r[usa + 1]) { r[p] = r[usa + 2 * i]; r[p + 1] = r[usa + 2 * i + 1]; }
-        }
+        if (r.Length % 512 != 0 || n != r.Length / 512 + 1 || usa < 0x2A || usa + 2 * n > 510) return false;
+        // FSCTL_GET_NTFS_FILE_RECORD can supply already-restored data. Raw disk reads
+        // must match every tag before we change any bytes, or the record is torn.
+        ushort tag = U16(r, usa);
+        for (int i = 1; i < n; i++)
+            if (U16(r, i * 512 - 2) != tag) return fromFileSystem;
+        for (int i = 1; i < n; i++)
+            WriteUInt16LittleEndian(r[(i * 512 - 2)..], U16(r, usa + 2 * i));
         return true;
     }
 
+    /// Parses a record already fixed up by Scan or ReadRecord.
     public static bool Parse(Span<byte> r, out MftRecord rec)
     {
         rec = default;
-        if (!Fixup(r)) return false;
-        int flags = U16(r, 0x16), used = Math.Min((int)U32(r, 0x18), r.Length), parent = 0, ns = -1;
+        if (r.Length < 48 || U32(r, 0) != 0x454C4946 || U32(r, 0x18) > r.Length) return false;
+        int flags = U16(r, 0x16), used = (int)U32(r, 0x18), parent = 0, ns = -1;
         string? name = null;
         HashSet<long>? ext = null;
         bool hasData = false, hasList = false;
