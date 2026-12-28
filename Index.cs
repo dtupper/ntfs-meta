@@ -228,15 +228,12 @@ sealed class Index(Volume vol)
         };
     });
 
-    public object Largest(string path, int limit, string? ext, int olderThanDays) => Read(() =>
+    public object Largest(string path, int limit, string? ext, int olderThanDays, int newerThanDays = 0) => Read(() =>
     {
-        long cutoff = long.MaxValue;
-        if (olderThanDays > 0)
-        {
-            long now = DateTime.UtcNow.ToFileTimeUtc();
-            long maxDays = now / TimeSpan.TicksPerDay;
-            cutoff = olderThanDays >= maxDays ? 0 : now - olderThanDays * TimeSpan.TicksPerDay;
-        }
+        long now = (olderThanDays > 0 || newerThanDays > 0) ? DateTime.UtcNow.ToFileTimeUtc() : 0;
+        long maxDays = now / TimeSpan.TicksPerDay;
+        long olderCutoff = olderThanDays > 0 ? (olderThanDays >= maxDays ? 0 : now - olderThanDays * TimeSpan.TicksPerDay) : long.MaxValue;
+        long newerCutoff = newerThanDays > 0 ? (newerThanDays >= maxDays ? 0 : now - newerThanDays * TimeSpan.TicksPerDay) : 0;
         string? targetExt = ext?.TrimStart('.');
         var top = new PriorityQueue<int, long>();
         int matched = 0;
@@ -244,7 +241,8 @@ sealed class Index(Volume vol)
         foreach (int i in FilesUnder(Resolve(path)))
         {
             ref var x = ref nodes[i];
-            if (olderThanDays > 0 && (x.Modified <= 0 || x.Modified >= cutoff)) continue;
+            if (olderThanDays > 0 && (x.Modified <= 0 || x.Modified >= olderCutoff)) continue;
+            if (newerThanDays > 0 && (x.Modified <= 0 || x.Modified < newerCutoff)) continue;
             if (targetExt != null && !ExtMatches(x.Name!, targetExt)) continue;
             matched++;
             matchedSize += x.Alloc;
