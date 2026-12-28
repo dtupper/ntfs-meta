@@ -58,7 +58,7 @@ app.Use(async (ctx, next) =>
 {
     string origin = ctx.Request.Headers.Origin.ToString();
     bool hostOk = ctx.Request.Host.Host.ToLowerInvariant() is "localhost" or "127.0.0.1" or "[::1]" or "::1";
-    if (!hostOk || origin.Length > 0 && !(Uri.TryCreate(origin, UriKind.Absolute, out var u) && u.IsLoopback)) ctx.Response.StatusCode = 403;
+    if (!hostOk || origin.Length > 0 && !(Uri.TryCreate(origin, UriKind.Absolute, out var u) && u.Scheme is ("http" or "https") && u.IsLoopback)) ctx.Response.StatusCode = 403;
     else await next();
 });
 
