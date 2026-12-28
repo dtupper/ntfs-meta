@@ -79,16 +79,25 @@ sealed class Volume
     public byte[]? ReadRecord(long frn)
     {
         var o = new byte[12 + RecordSize];
-        if (!DeviceIoControl(h, GetRecordCode, BitConverter.GetBytes(frn), 8, o, o.Length, out _, 0))
+        if (!DeviceIoControl(h, GetRecordCode, BitConverter.GetBytes(frn), 8, o, o.Length, out int n, 0))
             return Marshal.GetLastWin32Error() is 2 or 87 ? null : throw new Win32Exception();
+        if (n < 12 || U32(o, 8) != RecordSize || n < 12 + RecordSize)
+            throw new IOException("Incomplete NTFS file record");
         // NTFS returns the nearest in-use record at or below frn, so a mismatch means frn was deleted.
-        return (I64(o, 0) & M48) == frn ? o.AsSpan(12, (int)Math.Min(U32(o, 8), (uint)RecordSize)).ToArray() : null;
+        return (I64(o, 0) & M48) == frn ? o.AsSpan(12, RecordSize).ToArray() : null;
     }
 
     public (long Id, long Next) QueryJournal()
     {
         var o = new byte[80];
-        Ioctl(h, QueryJournalCode, null, o);
+        try
+        {
+            if (Ioctl(h, QueryJournalCode, null, o) < 24) throw new IOException("Incomplete USN journal header");
+        }
+        catch (Win32Exception e) when (e.NativeErrorCode == 1179) // ERROR_JOURNAL_NOT_ACTIVE
+        {
+            throw new IOException($"The USN journal is inactive on {Drive}:. Enable it with fsutil usn createjournal before starting.", e);
+        }
         return (I64(o, 0), I64(o, 16));
     }
 
@@ -103,15 +112,25 @@ sealed class Volume
         WriteInt64LittleEndian(i.AsSpan(32), id);
         var o = new byte[1 << 16];
         int n = Ioctl(journal, ReadJournalCode, i, o);
-        usn = I64(o, 0);
+        return ParseJournal(o.AsSpan(0, n), ref usn);
+    }
+
+    internal static HashSet<long> ParseJournal(ReadOnlySpan<byte> data, ref long usn)
+    {
+        if (data.Length < 8) throw new IOException("Incomplete USN journal response");
         var changed = new HashSet<long>();
-        for (int p = 8; p + 16 <= n;)
+        for (int p = 8; p < data.Length;)
         {
-            int len = (int)U32(o, p);
-            if (len <= 0) break;
-            if (U16(o, p + 4) == 2) changed.Add(I64(o, p + 8) & M48);
-            p += len;
+            // USN_RECORD_V2 has a 60-byte fixed prefix followed by the file name.
+            if (data.Length - p < 60) throw new IOException("Incomplete USN record");
+            uint len = U32(data, p);
+            if (len < 60 || len > data.Length - p)
+                throw new IOException("Invalid USN record length");
+            if (U16(data, p + 4) != 2) throw new IOException("Unsupported USN record version");
+            changed.Add(I64(data, p + 8) & M48);
+            p += (int)len;
         }
+        usn = I64(data, 0); // commit the cursor only after validating the entire batch
         return changed;
     }
 
