@@ -90,6 +90,9 @@ sealed class Volume
                 {
                     var record = buf.AsSpan(o, RecordSize);
                     if (Mft.Fixup(record)) f((int)idx, record);
+                    // A concurrent write can tear a raw read. Retry via NTFS, but skip unused slots.
+                    else if ((record.StartsWith("FILE"u8) || record.StartsWith("BAAD"u8)) && ReadRecord(idx) is { } current)
+                        f((int)idx, current);
                     idx++;
                 }
                 // With small clusters a record can straddle two noncontiguous runs.
