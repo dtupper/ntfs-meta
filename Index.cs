@@ -182,9 +182,17 @@ sealed class Index(Volume vol)
 
     public object Largest(string path, int limit, string? ext, int olderThanDays) => Read(() =>
     {
-        long cutoff = olderThanDays > 0 ? DateTime.UtcNow.AddDays(-olderThanDays).ToFileTimeUtc() : long.MaxValue;
+        long cutoff = long.MaxValue;
+        if (olderThanDays > 0)
+        {
+            long now = DateTime.UtcNow.ToFileTimeUtc();
+            long maxDays = now / TimeSpan.TicksPerDay;
+            cutoff = olderThanDays >= maxDays ? 0 : now - olderThanDays * TimeSpan.TicksPerDay;
+        }
+        string? targetExt = ext?.TrimStart('.');
         var hits = FilesUnder(Resolve(path))
-            .Where(i => nodes[i].Modified < cutoff && (ext == null || Ext(nodes[i].Name!) == ext.TrimStart('.').ToLowerInvariant()))
+            .Where(i => (olderThanDays <= 0 || (nodes[i].Modified > 0 && nodes[i].Modified < cutoff))
+                && (targetExt == null || ExtMatches(nodes[i].Name!, targetExt)))
             .ToList();
         return new
         {
@@ -203,8 +211,10 @@ sealed class Index(Volume vol)
             .ToList());
 
     public object Duplicates(string path, long minBytes, int limit) => Read(() =>
-        FilesUnder(Resolve(path))
-            .Where(i => nodes[i].Size >= minBytes)
+    {
+        long floor = Math.Max(0, minBytes);
+        return FilesUnder(Resolve(path))
+            .Where(i => nodes[i].Size >= floor)
             .GroupBy(i => (nodes[i].Size, nodes[i].Name!.ToLowerInvariant()))
             .Where(g => g.Count() > 1)
             .Select(g => (g, wasted: g.Sum(i => nodes[i].Alloc) - g.Max(i => nodes[i].Alloc)))
@@ -217,11 +227,12 @@ sealed class Index(Volume vol)
                 wasted = Human(d.wasted),
                 paths = d.g.Take(10).Select(PathOf).ToList(),
             })
-            .ToList());
+            .ToList();
+    });
 
     public object Find(string pattern, string path, int limit) => Read(() =>
         Under(Resolve(path))
-            .Where(i => nodes[i].Live && FileSystemName.MatchesSimpleExpression(pattern, nodes[i].Name, ignoreCase: true))
+            .Where(i => i != Root && nodes[i].Live && nodes[i].Name != null && FileSystemName.MatchesSimpleExpression(pattern, nodes[i].Name, ignoreCase: true))
             .OrderByDescending(i => nodes[i].Dir ? total[i] : nodes[i].Alloc).Take(limit)
             .Select(i => Entry(i, true))
             .ToList());
@@ -250,8 +261,13 @@ sealed class Index(Volume vol)
         int cur = Root;
         foreach (var part in path.Replace('/', '\\').Split('\\', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            if (cur == Root && part.EndsWith(':')) continue; // drive prefix
-            int next = kids[cur]?.FindIndex(c => string.Equals(nodes[c].Name, part, StringComparison.OrdinalIgnoreCase)) ?? -1;
+            if (cur == Root && part.EndsWith(':'))
+            {
+                if (part.Length != 2 || char.ToUpperInvariant(part[0]) != vol.Drive[0])
+                    throw new ArgumentException($"Path is not on volume {vol.Drive}: {path}");
+                continue;
+            }
+            int next = kids[cur]?.FindIndex(c => nodes[c].Live && string.Equals(nodes[c].Name, part, StringComparison.OrdinalIgnoreCase)) ?? -1;
             if (next < 0) throw new ArgumentException($"Path not found: {path}");
             cur = kids[cur]![next];
         }
@@ -261,7 +277,11 @@ sealed class Index(Volume vol)
     string PathOf(int i)
     {
         var parts = new List<string>();
-        for (int depth = 0; i != Root && depth < 256; depth++, i = nodes[i].Parent) parts.Add(nodes[i].Name!);
+        for (int depth = 0; i != Root && depth < 256 && i >= 0 && i < nodes.Length; depth++, i = nodes[i].Parent)
+        {
+            if (nodes[i].Name is not { } name) break;
+            parts.Add(name);
+        }
         parts.Reverse();
         return $"{vol.Drive}:\\" + string.Join('\\', parts);
     }
@@ -283,6 +303,13 @@ sealed class Index(Volume vol)
     {
         int dot = name.LastIndexOf('.');
         return dot > 0 && dot < name.Length - 1 ? name[(dot + 1)..].ToLowerInvariant() : "(none)";
+    }
+
+    static bool ExtMatches(string name, string targetExt)
+    {
+        int dot = name.LastIndexOf('.');
+        ReadOnlySpan<char> actual = dot > 0 && dot < name.Length - 1 ? name.AsSpan(dot + 1) : "(none)";
+        return actual.Equals(targetExt, StringComparison.OrdinalIgnoreCase);
     }
 
     static string? Date(long fileTime) =>
