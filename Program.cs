@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -42,10 +43,14 @@ Tool[] tools =
         a => index.Find(a.Str("pattern"), a.Str("path"), a.Limit(100))),
 ];
 
-var builder = WebApplication.CreateSlimBuilder();
-builder.Logging.ClearProviders();
-builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 1 << 20);
-builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
+// The empty builder reads no appsettings.json or environment variables, so nothing can move the listener off loopback.
+var builder = WebApplication.CreateEmptyBuilder(new());
+builder.Services.AddRoutingCore();
+builder.WebHost.UseKestrelCore().ConfigureKestrel(o =>
+{
+    o.Limits.MaxRequestBodySize = 1 << 20;
+    o.Listen(IPAddress.Loopback, port);
+});
 var app = builder.Build();
 
 // DNS-rebinding protection (required by the MCP spec): Host must be a loopback name, and any Origin must be loopback too.
