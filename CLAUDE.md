@@ -5,6 +5,7 @@ the NTFS master file table and kept current with the USN journal. Use it to find
 can be deleted or moved to cold storage.
 
 - Sizes are **on-disk** (allocated) bytes, so compressed, sparse and cloud-placeholder files count only what they occupy.
+  Very small files stored inside the MFT show 0 bytes; their space is part of `$MFT`.
 - For a directory, `modified` is the newest modification of any file inside it. An old date on a big directory makes it a cold-storage candidate.
 - `duplicates` matches files on name and size only. Contents are not compared, so present the results as candidates.
 - The server cannot read file contents, and cannot move or delete anything. Give recommendations and let the user act on them.
