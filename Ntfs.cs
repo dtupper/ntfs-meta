@@ -25,6 +25,10 @@ sealed class Volume
     readonly SafeFileHandle h;
     SafeFileHandle? journal; // separate handle: blocking journal reads would serialize other I/O
 
+    // Index.Load and then the single journal watcher own these synchronous I/O buffers.
+    readonly byte[] recordInput = new byte[8], recordOutput;
+    readonly byte[] journalInput = new byte[40], journalOutput = new byte[1 << 16];
+
     public Volume(string drive)
     {
         Drive = drive;
@@ -42,7 +46,7 @@ sealed class Volume
         RecordSize = c > 0 ? checked((int)(c * cluster)) : 1 << -c;
         if (cluster <= 0 || (cluster & (cluster - 1)) != 0 || RecordSize is < 1024 or > 65536 || (RecordSize & (RecordSize - 1)) != 0)
             throw new InvalidOperationException($"{drive}: has an unsupported NTFS geometry");
-        Reload();
+        recordOutput = new byte[12 + RecordSize];
     }
 
     /// Re-reads where the $MFT lives and how big it is; it grows as files are created.
@@ -99,10 +103,11 @@ sealed class Volume
     /// Current record via the file system (cache-coherent, unlike raw reads). Null if not in use; throws on I/O errors.
     public byte[]? ReadRecord(long frn)
     {
-        var o = new byte[12 + RecordSize];
-        if (!DeviceIoControl(h, GetRecordCode, BitConverter.GetBytes(frn), 8, o, o.Length, out int n, 0))
+        var o = recordOutput;
+        WriteInt64LittleEndian(recordInput, frn);
+        if (!DeviceIoControl(h, GetRecordCode, recordInput, recordInput.Length, o, o.Length, out int n, 0))
             return Marshal.GetLastWin32Error() is 2 or 87 ? null : throw new Win32Exception();
-        if (n < 12 || U32(o, 8) != RecordSize || n < 12 + RecordSize)
+        if (n < o.Length || U32(o, 8) != RecordSize)
             throw new IOException("Incomplete NTFS file record");
         // NTFS returns the nearest in-use record at or below frn, so a mismatch means frn was deleted.
         if ((I64(o, 0) & M48) != frn) return null;
@@ -129,12 +134,12 @@ sealed class Volume
     public HashSet<long> ReadJournal(long id, ref long usn)
     {
         journal ??= Open();
-        var i = new byte[40];
+        var i = journalInput;
         WriteInt64LittleEndian(i, usn);
         WriteUInt32LittleEndian(i.AsSpan(8), 0xFFFFFFFF); // all reasons
         WriteInt64LittleEndian(i.AsSpan(24), 1);          // wait for at least one byte
         WriteInt64LittleEndian(i.AsSpan(32), id);
-        var o = new byte[1 << 16];
+        var o = journalOutput;
         int n = Ioctl(journal, ReadJournalCode, i, o);
         return ParseJournal(o.AsSpan(0, n), ref usn);
     }
