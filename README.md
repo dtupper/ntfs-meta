@@ -13,7 +13,7 @@ bin\Release\net8.0\ntfs-meta.exe C: [--port 7801]     # elevated terminal: raw v
 |--------------|-------------------------------------------------------------------|
 | `summary`    | capacity / used / free, file and dir counts                       |
 | `list`       | children of a dir by recursive size (+ newest modification)       |
-| `largest`    | biggest files under a path; `ext`, `older_than_days` filters      |
+| `largest`    | biggest files under a path; `ext`, `older_than_days`, `newer_than_days` filters |
 | `extensions` | size by file extension                                            |
 | `duplicates` | same name + size groups, by reclaimable space                     |
 | `find`       | wildcard name search, largest first                               |
