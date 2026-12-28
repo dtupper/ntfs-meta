@@ -135,7 +135,7 @@ static class Mcp
             case "initialize":
                 reply["result"] = new JsonObject
                 {
-                    ["protocolVersion"] = p?["protocolVersion"] is JsonValue pv && pv.TryGetValue(out string? ver) ? ver : "2025-06-18",
+                    ["protocolVersion"] = p?["protocolVersion"] is JsonValue pv && pv.TryGetValue(out string? ver) && Versions.Contains(ver) ? ver : Versions[0],
                     ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
                     ["serverInfo"] = new JsonObject { ["name"] = "ntfs-meta", ["version"] = Version },
                     ["instructions"] = instructions,
