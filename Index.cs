@@ -1,4 +1,5 @@
 using System.IO.Enumeration;
+using System.Runtime.InteropServices;
 
 struct Node
 {
@@ -180,40 +181,50 @@ sealed class Index(Volume vol)
 
     // ---- queries -------------------------------------------------------------------------------
 
-    public object Summary() => Read(() =>
+    public object Summary()
     {
         var d = new DriveInfo(vol.Drive);
-        int dirs = 0;
-        foreach (ref var x in nodes.AsSpan()) if (x.Live && x.Dir) dirs++;
-        return new
+        long cap = d.TotalSize, free = d.TotalFreeSpace;
+        return Read(() =>
         {
-            volume = $"{vol.Drive}:\\",
-            capacity = Human(d.TotalSize),
-            used = Human(d.TotalSize - d.TotalFreeSpace),
-            free = Human(d.TotalFreeSpace),
-            indexed = Human(Root < total.Length ? total[Root] : 0),
-            files = Root < files.Length ? files[Root] : 0,
-            dirs,
-            mft_records = nodes.Length,
-            journal_changes = changes,
-            last_change = changes > 0 ? lastChange.ToString("s") : null,
-            error, // set while the journal is lost and rescans are failing: results are stale
-        };
-    });
+            int dirs = 0;
+            foreach (ref var x in nodes.AsSpan()) if (x.Live && x.Dir) dirs++;
+            return new
+            {
+                volume = $"{vol.Drive}:\\",
+                capacity = Human(cap),
+                used = Human(cap - free),
+                free = Human(free),
+                indexed = Human(Root < total.Length ? total[Root] : 0),
+                files = Root < files.Length ? files[Root] : 0,
+                dirs,
+                mft_records = nodes.Length,
+                journal_changes = changes,
+                last_change = changes > 0 ? lastChange.ToString("s") : null,
+                error, // set while the journal is lost and rescans are failing: results are stale
+            };
+        });
+    }
 
     public object List(string path, int limit) => Read(() =>
     {
         int r = Resolve(path);
-        var children = new List<int>();
+        var top = new PriorityQueue<int, long>();
+        int childCount = 0;
         for (int c = head[r]; c >= 0; c = next[c])
-            if (nodes[c].Live && nodes[c].Name != null) children.Add(c);
+        {
+            if (!nodes[c].Live || nodes[c].Name == null) continue;
+            childCount++;
+            EnqueueTop(top, c, total[c], limit);
+        }
+        var entries = DrainDescending(top).Select(c => Entry(c, false)).ToList();
         return new
         {
             path = PathOf(r),
             size = Human(total[r]),
             files = files[r],
-            entries = children.OrderByDescending(c => total[c]).Take(limit).Select(c => Entry(c, false)).ToList(),
-            omitted = Math.Max(0, children.Count - limit),
+            entries,
+            omitted = Math.Max(0, childCount - entries.Count),
         };
     });
 
@@ -227,52 +238,92 @@ sealed class Index(Volume vol)
             cutoff = olderThanDays >= maxDays ? 0 : now - olderThanDays * TimeSpan.TicksPerDay;
         }
         string? targetExt = ext?.TrimStart('.');
-        var hits = FilesUnder(Resolve(path))
-            .Where(i => (olderThanDays <= 0 || (nodes[i].Modified > 0 && nodes[i].Modified < cutoff))
-                && (targetExt == null || ExtMatches(nodes[i].Name!, targetExt)))
-            .ToList();
+        var top = new PriorityQueue<int, long>();
+        int matched = 0;
+        long matchedSize = 0;
+        foreach (int i in FilesUnder(Resolve(path)))
+        {
+            ref var x = ref nodes[i];
+            if (olderThanDays > 0 && (x.Modified <= 0 || x.Modified >= cutoff)) continue;
+            if (targetExt != null && !ExtMatches(x.Name!, targetExt)) continue;
+            matched++;
+            matchedSize += x.Alloc;
+            EnqueueTop(top, i, x.Alloc, limit);
+        }
         return new
         {
-            matched = hits.Count,
-            matched_size = Human(hits.Sum(i => nodes[i].Alloc)),
-            files = hits.OrderByDescending(i => nodes[i].Alloc).Take(limit).Select(i => Entry(i, true)).ToList(),
+            matched,
+            matched_size = Human(matchedSize),
+            files = DrainDescending(top).Select(i => Entry(i, true)).ToList(),
         };
     });
 
     public object Extensions(string path, int limit) => Read(() =>
-        FilesUnder(Resolve(path))
-            .GroupBy(i => Ext(nodes[i].Name!))
-            .Select(g => (ext: g.Key, bytes: g.Sum(i => nodes[i].Alloc), count: g.Count()))
-            .OrderByDescending(g => g.bytes).Take(limit)
-            .Select(g => new { g.ext, size = Human(g.bytes), bytes = g.bytes, g.count })
-            .ToList());
+    {
+        var byExt = new Dictionary<string, (long Bytes, int Count)>();
+        foreach (int i in FilesUnder(Resolve(path)))
+        {
+            ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(byExt, Ext(nodes[i].Name!), out _);
+            entry.Bytes += nodes[i].Alloc;
+            entry.Count++;
+        }
+        var top = new PriorityQueue<(string Ext, long Bytes, int Count), long>();
+        foreach (var (ext, stats) in byExt)
+            EnqueueTop(top, (ext, stats.Bytes, stats.Count), stats.Bytes, limit);
+        return DrainDescending(top)
+            .Select(g => new { ext = g.Ext, size = Human(g.Bytes), bytes = g.Bytes, count = g.Count })
+            .ToList();
+    });
 
     public object Duplicates(string path, long minBytes, int limit) => Read(() =>
     {
         long floor = Math.Max(0, minBytes);
-        return FilesUnder(Resolve(path))
-            .Where(i => nodes[i].Size >= floor)
-            .GroupBy(i => (nodes[i].Size, nodes[i].Name!.ToLowerInvariant()))
-            .Where(g => g.Count() > 1)
-            .Select(g => (g, wasted: g.Sum(i => nodes[i].Alloc) - g.Max(i => nodes[i].Alloc)))
-            .OrderByDescending(d => d.wasted).Take(limit)
+        var groups = new Dictionary<(long Size, string Name), List<int>>(DupKeyComparer.Instance);
+        foreach (int i in FilesUnder(Resolve(path)))
+        {
+            ref var x = ref nodes[i];
+            if (x.Size < floor) continue;
+            ref var list = ref CollectionsMarshal.GetValueRefOrAddDefault(groups, (x.Size, x.Name!), out _);
+            (list ??= []).Add(i);
+        }
+        var top = new PriorityQueue<(List<int> Group, long Wasted), long>();
+        foreach (var g in groups.Values)
+        {
+            if (g.Count <= 1) continue;
+            long sumAlloc = 0, maxAlloc = 0;
+            foreach (int i in g)
+            {
+                long a = nodes[i].Alloc;
+                sumAlloc += a;
+                if (a > maxAlloc) maxAlloc = a;
+            }
+            long wasted = sumAlloc - maxAlloc;
+            EnqueueTop(top, (g, wasted), wasted, limit);
+        }
+        return DrainDescending(top)
             .Select(d => new
             {
-                name = nodes[d.g.First()].Name,
-                size = Human(nodes[d.g.First()].Size),
-                copies = d.g.Count(),
-                wasted = Human(d.wasted),
-                paths = d.g.Take(10).Select(PathOf).ToList(),
+                name = nodes[d.Group[0]].Name,
+                size = Human(nodes[d.Group[0]].Size),
+                copies = d.Group.Count,
+                wasted = Human(d.Wasted),
+                paths = d.Group.Take(10).Select(PathOf).ToList(),
             })
             .ToList();
     });
 
     public object Find(string pattern, string path, int limit) => Read(() =>
-        Under(Resolve(path))
-            .Where(i => i != Root && nodes[i].Live && nodes[i].Name != null && FileSystemName.MatchesSimpleExpression(pattern, nodes[i].Name, ignoreCase: true))
-            .OrderByDescending(i => nodes[i].Dir ? total[i] : nodes[i].Alloc).Take(limit)
-            .Select(i => Entry(i, true))
-            .ToList());
+    {
+        var top = new PriorityQueue<int, long>();
+        foreach (int i in Under(Resolve(path)))
+        {
+            ref var x = ref nodes[i];
+            if (i == Root || !x.Live || x.Name == null) continue;
+            if (!FileSystemName.MatchesSimpleExpression(pattern, x.Name, ignoreCase: true)) continue;
+            EnqueueTop(top, i, x.Dir ? total[i] : x.Alloc, limit);
+        }
+        return DrainDescending(top).Select(i => Entry(i, true)).ToList();
+    });
 
     // ---- helpers -------------------------------------------------------------------------------
 
@@ -358,12 +409,37 @@ sealed class Index(Volume vol)
 
     const long MaxFileTime = 2650467743999999999; // 9999-12-31, the DateTime limit
 
+    static readonly string[] Units = ["B", "KB", "MB", "GB", "TB", "PB"];
+
     static string Human(long bytes)
     {
-        string[] units = ["B", "KB", "MB", "GB", "TB", "PB"];
         double v = bytes;
         int u = 0;
-        for (; v >= 1024 && u < units.Length - 1; u++) v /= 1024;
-        return $"{v:0.#} {units[u]}";
+        for (; v >= 1024 && u < Units.Length - 1; u++) v /= 1024;
+        return $"{v:0.#} {Units[u]}";
+    }
+
+    static void EnqueueTop<T>(PriorityQueue<T, long> pq, T item, long score, int limit)
+    {
+        if (limit <= 0) return;
+        if (pq.Count < limit) pq.Enqueue(item, score);
+        else if (pq.TryPeek(out _, out long min) && score > min) pq.EnqueueDequeue(item, score);
+    }
+
+    static List<T> DrainDescending<T>(PriorityQueue<T, long> pq)
+    {
+        var list = new List<T>(pq.Count);
+        while (pq.Count > 0) list.Add(pq.Dequeue());
+        list.Reverse();
+        return list;
+    }
+
+    sealed class DupKeyComparer : IEqualityComparer<(long Size, string Name)>
+    {
+        public static readonly DupKeyComparer Instance = new();
+        public bool Equals((long Size, string Name) x, (long Size, string Name) y) =>
+            x.Size == y.Size && string.Equals(x.Name, y.Name, StringComparison.OrdinalIgnoreCase);
+        public int GetHashCode((long Size, string Name) obj) =>
+            HashCode.Combine(obj.Size, StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Name));
     }
 }
