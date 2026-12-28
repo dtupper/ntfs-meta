@@ -11,6 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
@@ -29,6 +30,7 @@ jobs:
           if ($LASTEXITCODE -ne 1) { throw "bad --port should exit 1, got $LASTEXITCODE" }
           $global:LASTEXITCODE = 0  # the runner fails the step on a leftover non-zero exit code
 
+          $env:Kestrel__Endpoints__Stray__Url = 'http://0.0.0.0:7899'  # must be ignored: the server is loopback-only
           $p = Start-Process $exe 'C: --port 7801' -PassThru -NoNewWindow
           try {
             $s = $null
@@ -45,5 +47,38 @@ jobs:
 
             $r = Invoke-RestMethod http://127.0.0.1:7801/mcp -Method Post -ContentType application/json -Body '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
             if ($r.result.tools.Count -lt 6) { throw 'tools/list incomplete' }
+
+            if (Get-NetTCPConnection -State Listen -LocalPort 7899 -ErrorAction SilentlyContinue) { throw 'Kestrel configuration moved the listener' }
+
+            $code = (Invoke-WebRequest 'http://127.0.0.1:7801/api/largest?older_than=365' -SkipHttpErrorCheck).StatusCode
+            if ($code -ne 400) { throw "unknown parameter should get 400, got $code" }
+
+            # The index must follow the USN journal: create, rename and delete a real file.
+            function Wait-Find($name, $count) {
+              for ($i = 0; $i -lt 30; $i++) {
+                $hits = @((Invoke-WebRequest "http://127.0.0.1:7801/api/find?pattern=$name").Content | ConvertFrom-Json)
+                if ($hits.Count -eq $count) { return $hits }
+                Start-Sleep 1
+              }
+              throw "find $name returned $($hits.Count) results, expected $count"
+            }
+            $dir = "C:\ntfs-meta-ci-$PID"
+            New-Item -ItemType Directory $dir | Out-Null
+            [IO.File]::WriteAllBytes("$dir\a-$PID.bin", [byte[]]::new(5MB))
+            $hit = @(Wait-Find "a-$PID.bin" 1)[0]
+            if ($hit.path -ne "$dir\a-$PID.bin") { throw "wrong path: $($hit.path)" }
+            Rename-Item "$dir\a-$PID.bin" "b-$PID.bin"
+            $null = Wait-Find "b-$PID.bin" 1
+            $null = Wait-Find "a-$PID.bin" 0
+            $l = Invoke-RestMethod "http://127.0.0.1:7801/api/list?path=$dir"
+            if ($l.files -ne 1 -or $l.entries[0].bytes -ne 5MB) { throw "wrong directory totals: $($l | ConvertTo-Json)" }
+            Remove-Item -Recurse $dir
+            $null = Wait-Find "b-$PID.bin" 0
+
+            $s = Invoke-RestMethod http://127.0.0.1:7801/api/summary
+            if ($s.error) { throw "index reports an error: $($s.error)" }
           }
-          finally { Stop-Process $p -ErrorAction SilentlyContinue }
+          finally {
+            Stop-Process $p -ErrorAction SilentlyContinue
+            Remove-Item -Recurse "C:\ntfs-meta-ci-$PID" -ErrorAction SilentlyContinue
+          }
