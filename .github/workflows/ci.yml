@@ -70,8 +70,15 @@ jobs:
             Rename-Item "$dir\a-$PID.bin" "b-$PID.bin"
             $null = Wait-Find "b-$PID.bin" 1
             $null = Wait-Find "a-$PID.bin" 0
-            $l = Invoke-RestMethod "http://127.0.0.1:7801/api/list?path=$dir"
+            for ($i = 0; $i -lt 15; $i++) {  # totals are rebuilt at most every two seconds
+              $l = Invoke-RestMethod "http://127.0.0.1:7801/api/list?path=$dir"
+              if ($l.files -eq 1 -and $l.entries[0].bytes -eq 5MB) { break }
+              Start-Sleep 1
+            }
             if ($l.files -ne 1 -or $l.entries[0].bytes -ne 5MB) { throw "wrong directory totals: $($l | ConvertTo-Json)" }
+            $n = Invoke-RestMethod "http://127.0.0.1:7801/api/largest?path=$dir&newer_than_days=1"
+            $o = Invoke-RestMethod "http://127.0.0.1:7801/api/largest?path=$dir&older_than_days=1"
+            if ($n.matched -ne 1 -or $o.matched -ne 0) { throw "date filters matched $($n.matched) new and $($o.matched) old files" }
             Remove-Item -Recurse $dir
             $null = Wait-Find "b-$PID.bin" 0
 
