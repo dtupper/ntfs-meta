@@ -13,12 +13,14 @@ bin\Release\net8.0\ntfs-meta.exe C: [--port 7801]     # elevated terminal: raw v
 |--------------|-------------------------------------------------------------------|
 | `summary`    | capacity / used / free, file and dir counts                       |
 | `list`       | children of a dir by recursive size (+ newest modification)       |
-| `largest`    | biggest files under a path; `ext`, `older_than_days` filters      |
+| `largest`    | biggest files under a path; `ext`, `older_than_days`, `newer_than_days` filters |
 | `extensions` | size by file extension                                            |
 | `duplicates` | same name + size groups, by reclaimable space                     |
 | `find`       | wildcard name search, largest first                               |
 
 `duplicates` takes a `min_mb` parameter, default 10.
+
+Unknown parameters and negative numbers are rejected with an error, so a misspelled filter never returns unfiltered results.
 
 - REST: `GET /api` lists the tools. `GET /api/list?path=C:\Users&limit=20` calls one.
 - MCP: `POST /mcp` (streamable HTTP, stateless). `.mcp.json` registers it for Claude Code in this directory.
@@ -37,7 +39,7 @@ Thus, per [Benn Jordan's blog on Vibe Coding Ethics](https://www.bennjordan.com/
 
 - Windows with an NTFS volume, and the .NET 8 SDK to build.
 - An elevated terminal: raw volume access needs admin.
-- An active USN journal on the volume (the default on the system drive).
+- An active USN journal on the volume (the default on the system drive). `fsutil usn createjournal` turns it on for other volumes.
 
 ## Security
 
@@ -45,8 +47,8 @@ This server is for local agents and applications on a machine you control. It ha
 
 So, yes! If you open this to the network or don't trust everything on your PC, then you can get yourself into (relatively low-stakes) trouble. In other words: this is a _deliberate_ footgun. Don't use it unless you trust every application on your computer with the ability to read the full file tree and metadata of the disk.
 
-- It listens on 127.0.0.1 only.
-- It rejects requests whose `Host` isn't a loopback name (blocking DNS rebinding) or whose `Origin` isn't loopback.
+- It listens on 127.0.0.1 only, and ignores `appsettings.json` and ASP.NET Core environment variables that could change that.
+- It rejects requests whose `Host` isn't a loopback name (blocking DNS rebinding) or whose `Origin` isn't an http(s) loopback address.
 - Any local process or user can list every file name, size and date on the volume, regardless of file ACLs, because the server reads the MFT as admin.
   - Don't run it on shared or multi-user machines.
   - Stop it when you're done.
@@ -63,6 +65,7 @@ So, yes! If you open this to the network or don't trust everything on your PC, t
 ## Limits
 
 - Hard-linked files are counted once, under their first name.
+- Very small files stored inside their MFT record show 0 bytes on disk, because `$MFT` already accounts for that space.
 - Alternate data streams and directory index blocks are not counted. This includes the data of CompactOS/WOF-compressed files.
 - An `$MFT` so fragmented that it needs an attribute list is not supported. The server refuses to start in that case.
 - For a file so fragmented that its attribute list is itself non-resident, live size and name changes may lag until restart.

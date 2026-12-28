@@ -25,21 +25,28 @@ sealed class Volume
     readonly SafeFileHandle h;
     SafeFileHandle? journal; // separate handle: blocking journal reads would serialize other I/O
 
+    // Index.Load and then the single journal watcher own these synchronous I/O buffers.
+    readonly byte[] recordInput = new byte[8], recordOutput;
+    readonly byte[] journalInput = new byte[40], journalOutput = new byte[1 << 16];
+
     public Volume(string drive)
     {
         Drive = drive;
         h = Open();
         var boot = new byte[4096];
-        RandomAccess.Read(h, boot, 0);
+        if (RandomAccess.Read(h, boot, 0) != boot.Length) throw new IOException("Short read from NTFS boot sector");
         if (Encoding.ASCII.GetString(boot, 3, 4) != "NTFS") throw new InvalidOperationException($"{drive}: is not NTFS");
 
         int spc = boot[0x0D];
-        cluster = (long)U16(boot, 0x0B) * (spc <= 0x80 ? spc : 1 << (256 - spc));
-        sbyte c = (sbyte)boot[0x40];
-        RecordSize = c > 0 ? (int)(c * cluster) : 1 << -c;
-        if (cluster <= 0 || RecordSize is < 1024 or > 65536 || (RecordSize & (RecordSize - 1)) != 0)
+        int sector = U16(boot, 0x0B);
+        int c = (sbyte)boot[0x40];
+        if (sector is < 512 or > 4096 || (sector & (sector - 1)) != 0 || spc is > 128 and < 244 || c < -16)
             throw new InvalidOperationException($"{drive}: has an unsupported NTFS geometry");
-        Reload();
+        cluster = (long)sector * (spc <= 0x80 ? spc : 1 << (256 - spc));
+        RecordSize = c > 0 ? checked((int)(c * cluster)) : 1 << -c;
+        if (cluster <= 0 || (cluster & (cluster - 1)) != 0 || RecordSize is < 1024 or > 65536 || (RecordSize & (RecordSize - 1)) != 0)
+            throw new InvalidOperationException($"{drive}: has an unsupported NTFS geometry");
+        recordOutput = new byte[12 + RecordSize];
     }
 
     /// Re-reads where the $MFT lives and how big it is; it grows as files are created.
@@ -47,9 +54,10 @@ sealed class Volume
     {
         // Record 0 is $MFT itself; its $DATA runs tell us where every other record lives.
         var rec = ReadRecord(0) ?? throw new InvalidOperationException("Unreadable $MFT record");
-        if (!Mft.Fixup(rec)) throw new InvalidOperationException("Unreadable $MFT record");
         var (r, bytes) = Mft.MftDataRuns(rec);
-        if (r.Sum(x => x.Len) * cluster < bytes) throw new InvalidOperationException("$MFT is too fragmented (needs an attribute list); not supported");
+        if (bytes < 6L * RecordSize || bytes % RecordSize != 0 || bytes / RecordSize > Array.MaxLength)
+            throw new InvalidOperationException("Invalid or unsupported $MFT size");
+        if (checked(r.Sum(x => x.Len) * cluster) < bytes) throw new InvalidOperationException("$MFT is too fragmented (needs an attribute list); not supported");
         (runs, RecordCount) = (r, bytes / RecordSize);
     }
 
@@ -60,35 +68,68 @@ sealed class Volume
     {
         var buf = new byte[4 << 20];
         long idx = 0;
+        int pending = 0;
         foreach (var (lcn, len) in runs)
         {
-            long bytes = len * cluster;
-            if (lcn < 0) { idx += bytes / RecordSize; continue; }
-            for (long pos = 0; pos < bytes && idx < RecordCount; pos += buf.Length)
+            if (idx == RecordCount) break;
+            long bytes = Math.Min(checked(len * cluster), (RecordCount - idx) * RecordSize - pending);
+            if (lcn < 0)
             {
-                int want = (int)Math.Min(buf.Length, bytes - pos);
-                int n = RandomAccess.Read(h, buf.AsSpan(0, want), lcn * cluster + pos);
+                if (pending != 0 || bytes % RecordSize != 0) throw new IOException("Partial sparse $MFT record");
+                idx += bytes / RecordSize;
+                continue;
+            }
+            for (long pos = 0; pos < bytes;)
+            {
+                int want = (int)Math.Min(buf.Length - pending, bytes - pos);
+                int n = RandomAccess.Read(h, buf.AsSpan(pending, want), checked(lcn * cluster + pos));
                 if (n != want) throw new IOException("Short read from $MFT");
-                for (int o = 0; o + RecordSize <= n && idx < RecordCount; o += RecordSize)
-                    f((int)idx++, buf.AsSpan(o, RecordSize));
+                pos += n;
+                int end = pending + n, o = 0;
+                for (; o + RecordSize <= end; o += RecordSize)
+                {
+                    var record = buf.AsSpan(o, RecordSize);
+                    if (Mft.Fixup(record)) f((int)idx, record);
+                    // A concurrent write can tear a raw read. Retry via NTFS, but skip unused slots.
+                    else if ((record.StartsWith("FILE"u8) || record.StartsWith("BAAD"u8)) && ReadRecord(idx) is { } current)
+                        f((int)idx, current);
+                    idx++;
+                }
+                // With small clusters a record can straddle two noncontiguous runs.
+                pending = end - o;
+                if (pending != 0) buf.AsSpan(o, pending).CopyTo(buf);
             }
         }
+        if (idx != RecordCount) throw new IOException("Incomplete $MFT run list");
     }
 
     /// Current record via the file system (cache-coherent, unlike raw reads). Null if not in use; throws on I/O errors.
     public byte[]? ReadRecord(long frn)
     {
-        var o = new byte[12 + RecordSize];
-        if (!DeviceIoControl(h, GetRecordCode, BitConverter.GetBytes(frn), 8, o, o.Length, out _, 0))
+        var o = recordOutput;
+        WriteInt64LittleEndian(recordInput, frn);
+        if (!DeviceIoControl(h, GetRecordCode, recordInput, recordInput.Length, o, o.Length, out int n, 0))
             return Marshal.GetLastWin32Error() is 2 or 87 ? null : throw new Win32Exception();
+        if (n < o.Length || U32(o, 8) != RecordSize)
+            throw new IOException("Incomplete NTFS file record");
         // NTFS returns the nearest in-use record at or below frn, so a mismatch means frn was deleted.
-        return (I64(o, 0) & M48) == frn ? o.AsSpan(12, (int)Math.Min(U32(o, 8), (uint)RecordSize)).ToArray() : null;
+        if ((I64(o, 0) & M48) != frn) return null;
+        var record = o.AsSpan(12, RecordSize);
+        if (!Mft.Fixup(record, fromFileSystem: true)) throw new IOException($"Invalid NTFS file record {frn}");
+        return record.ToArray();
     }
 
     public (long Id, long Next) QueryJournal()
     {
         var o = new byte[80];
-        Ioctl(h, QueryJournalCode, null, o);
+        try
+        {
+            if (Ioctl(h, QueryJournalCode, null, o) < 24) throw new IOException("Incomplete USN journal header");
+        }
+        catch (Win32Exception e) when (e.NativeErrorCode == 1179) // ERROR_JOURNAL_NOT_ACTIVE
+        {
+            throw new IOException($"The USN journal is inactive on {Drive}:. Enable it with fsutil usn createjournal before starting.", e);
+        }
         return (I64(o, 0), I64(o, 16));
     }
 
@@ -96,22 +137,32 @@ sealed class Volume
     public HashSet<long> ReadJournal(long id, ref long usn)
     {
         journal ??= Open();
-        var i = new byte[40];
+        var i = journalInput;
         WriteInt64LittleEndian(i, usn);
         WriteUInt32LittleEndian(i.AsSpan(8), 0xFFFFFFFF); // all reasons
         WriteInt64LittleEndian(i.AsSpan(24), 1);          // wait for at least one byte
         WriteInt64LittleEndian(i.AsSpan(32), id);
-        var o = new byte[1 << 16];
+        var o = journalOutput;
         int n = Ioctl(journal, ReadJournalCode, i, o);
-        usn = I64(o, 0);
+        return ParseJournal(o.AsSpan(0, n), ref usn);
+    }
+
+    internal static HashSet<long> ParseJournal(ReadOnlySpan<byte> data, ref long usn)
+    {
+        if (data.Length < 8) throw new IOException("Incomplete USN journal response");
         var changed = new HashSet<long>();
-        for (int p = 8; p + 16 <= n;)
+        for (int p = 8; p < data.Length;)
         {
-            int len = (int)U32(o, p);
-            if (len <= 0) break;
-            if (U16(o, p + 4) == 2) changed.Add(I64(o, p + 8) & M48);
-            p += len;
+            // USN_RECORD_V2 has a 60-byte fixed prefix followed by the file name.
+            if (data.Length - p < 60) throw new IOException("Incomplete USN record");
+            uint len = U32(data, p);
+            if (len < 60 || len > data.Length - p)
+                throw new IOException("Invalid USN record length");
+            if (U16(data, p + 4) != 2) throw new IOException("Unsupported USN record version");
+            changed.Add(I64(data, p + 8) & M48);
+            p += (int)len;
         }
+        usn = I64(data, 0); // commit the cursor only after validating the entire batch
         return changed;
     }
 
@@ -130,24 +181,27 @@ static class Mft
     const uint StandardInfo = 0x10, AttrList = 0x20, FileName = 0x30, Data = 0x80, End = 0xFFFFFFFF;
 
     /// Validates the FILE signature and undoes the update-sequence protection on each 512-byte stride.
-    public static bool Fixup(Span<byte> r)
+    public static bool Fixup(Span<byte> r, bool fromFileSystem = false)
     {
         if (r.Length < 48 || U32(r, 0) != 0x454C4946) return false; // "FILE"
         int usa = U16(r, 4), n = U16(r, 6);
-        if (usa + 2 * n > r.Length) return false;
-        for (int i = 1; i < n && i * 512 <= r.Length; i++)
-        {
-            int p = i * 512 - 2;
-            if (r[p] == r[usa] && r[p + 1] == r[usa + 1]) { r[p] = r[usa + 2 * i]; r[p + 1] = r[usa + 2 * i + 1]; }
-        }
+        if (r.Length % 512 != 0 || n != r.Length / 512 + 1 || usa < 0x2A || usa + 2 * n > 510) return false;
+        // FSCTL_GET_NTFS_FILE_RECORD can supply already-restored data. Raw disk reads
+        // must match every tag before we change any bytes, or the record is torn.
+        ushort tag = U16(r, usa);
+        for (int i = 1; i < n; i++)
+            if (U16(r, i * 512 - 2) != tag) return fromFileSystem;
+        for (int i = 1; i < n; i++)
+            WriteUInt16LittleEndian(r[(i * 512 - 2)..], U16(r, usa + 2 * i));
         return true;
     }
 
+    /// Parses a record already fixed up by Scan or ReadRecord.
     public static bool Parse(Span<byte> r, out MftRecord rec)
     {
         rec = default;
-        if (!Fixup(r)) return false;
-        int flags = U16(r, 0x16), used = Math.Min((int)U32(r, 0x18), r.Length), parent = 0, ns = -1;
+        if (r.Length < 48 || U32(r, 0) != 0x454C4946 || U32(r, 0x18) > r.Length) return false;
+        int flags = U16(r, 0x16), used = (int)U32(r, 0x18), parent = 0, ns = -1;
         string? name = null;
         HashSet<long>? ext = null;
         bool hasData = false, hasList = false;
@@ -192,7 +246,8 @@ static class Mft
                     }
                     break;
                 case Data when a[9] == 0: // unnamed stream only; ADS are ignored
-                    if (resident) { hasData = true; size = alloc = v.Length; }
+                    // Resident data lives inside the already-counted $MFT, with no clusters of its own.
+                    if (resident) { hasData = true; size = v.Length; alloc = 0; }
                     else if (len >= 0x40 && I64(a, 0x10) == 0) // first extent carries the sizes
                     {
                         hasData = true;
@@ -211,6 +266,8 @@ static class Mft
     /// Extents (in clusters) and byte length of the unnamed $DATA attribute in a fixed-up record.
     public static (List<(long Lcn, long Len)> Runs, long Bytes) MftDataRuns(Span<byte> r)
     {
+        if (r.Length < 48 || U32(r, 0x18) < 48 || U32(r, 0x18) > r.Length) throw new InvalidOperationException("Corrupt $MFT record length");
+        r = r[..(int)U32(r, 0x18)];
         for (int off = U16(r, 0x14); off + 16 <= r.Length;)
         {
             uint type = U32(r, off);
@@ -223,18 +280,23 @@ static class Mft
 
             var runs = new List<(long, long)>();
             long lcn = 0;
-            for (int p = U16(a, 0x20); p < a.Length && a[p] != 0;)
+            int p = U16(a, 0x20);
+            if (p < 0x40 || p >= a.Length) throw new InvalidOperationException("Corrupt $MFT run offset");
+            while (p < a.Length && a[p] != 0)
             {
                 int ls = a[p] & 0xF, os = a[p] >> 4;
-                if (ls > 8 || os > 8 || p + 1 + ls + os > a.Length) throw new InvalidOperationException("Corrupt $MFT run list");
+                if (ls is 0 or > 8 || os > 8 || p + 1 + ls + os > a.Length) throw new InvalidOperationException("Corrupt $MFT run list");
                 p++;
                 long count = Le(a.Slice(p, ls), false);
+                if (count <= 0) throw new InvalidOperationException("Corrupt $MFT run length");
                 p += ls;
                 if (os == 0) { runs.Add((-1, count)); continue; } // sparse
-                lcn += Le(a.Slice(p, os), true);
+                lcn = checked(lcn + Le(a.Slice(p, os), true));
+                if (lcn < 0) throw new InvalidOperationException("Corrupt $MFT cluster number");
                 p += os;
                 runs.Add((lcn, count));
             }
+            if (p == a.Length || runs.Count == 0) throw new InvalidOperationException("Incomplete $MFT run list");
             return (runs, I64(a, 0x30));
         }
         throw new InvalidOperationException("$MFT has no $DATA attribute");
