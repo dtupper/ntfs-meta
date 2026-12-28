@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Reflection;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
@@ -24,7 +25,11 @@ catch (Exception e) { Console.Error.WriteLine(e is UnauthorizedAccessException ?
 Console.WriteLine($"Indexed {index.Count:N0} MFT records on {drive}: in {sw.Elapsed.TotalSeconds:0.0}s");
 new Thread(index.Watch) { IsBackground = true }.Start();
 
-var json = new JsonSerializerOptions { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
+var json = new JsonSerializerOptions
+{
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping, // keep names readable; responses are JSON, never HTML
+};
 Tool[] tools =
 [
     new("summary", "Volume capacity, used/free space, file and directory counts.",
