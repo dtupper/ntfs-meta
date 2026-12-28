@@ -20,7 +20,7 @@ sealed class Index(Volume vol)
     List<int>?[] kids = [];
     long[] total = [], newest = [];
     int[] files = [];
-    bool dirty;
+    bool dirty, hasBuilt;
     long journalId, usn, changes, built;
     DateTime lastChange;
     string? error;
@@ -29,11 +29,11 @@ sealed class Index(Volume vol)
 
     public void Load()
     {
+        var (id, next) = vol.QueryJournal(); // before Reload/Scan so MFT growth and changes during startup aren't missed
         vol.Reload(); // the MFT may have grown since the last scan
-        var (id, next) = vol.QueryJournal(); // before the scan, so nothing that changes during it is missed
         var n = new Node[vol.RecordCount];
         vol.Scan((i, raw) => { if (Mft.Parse(raw, out var r)) Apply(n, i, r); });
-        lock (gate) { nodes = n; journalId = id; usn = next; dirty = true; built = 0; error = null; }
+        lock (gate) { nodes = n; journalId = id; usn = next; dirty = true; hasBuilt = false; built = 0; error = null; }
     }
 
     /// Follows the USN journal forever; falls back to a full rescan if the journal is lost.
@@ -76,18 +76,29 @@ sealed class Index(Volume vol)
 
     void Refresh(int i, MftRecord? r)
     {
-        if (i >= nodes.Length) Array.Resize(ref nodes, i + i / 4 + 1024);
-        if (r is not { } x) { nodes[i].Live = false; return; }
+        if (i < 0) return;
+        if (r is not { } x)
+        {
+            if (i < nodes.Length) nodes[i] = default;
+            return;
+        }
+        if (i >= nodes.Length)
+        {
+            long grown = Math.Min(Array.MaxLength, Math.Max((long)i + 1, (long)i + i / 4 + 1024));
+            if (grown <= i) return;
+            Array.Resize(ref nodes, (int)grown);
+        }
         if (x.Base == 0 && x.Name == null && x.Ext != null) nodes[i].Name = null; // name lives in an extension, re-applied next
         Apply(nodes, i, x);
     }
 
     static void Apply(Node[] nodes, int i, in MftRecord r)
     {
-        if (!r.InUse) { if (r.Base == 0) nodes[i].Live = false; return; }
+        if (!r.InUse) { if (r.Base == 0) nodes[i] = default; return; }
         if (r.Base != 0) // extension record: contributes attributes that overflowed its base record
         {
-            if (r.Base >= nodes.Length) return;
+            nodes[i] = default; // clear if this slot previously held a base record
+            if (r.Base == i || r.Base >= nodes.Length) return;
             ref var b = ref nodes[r.Base];
             if (r.HasData) (b.Size, b.Alloc) = (r.Size, r.Alloc);
             if (r.Name != null && b.Name == null) (b.Name, b.Parent) = (r.Name, r.Parent);
@@ -120,14 +131,14 @@ sealed class Index(Volume vol)
                 if (j >= n || !nodes[j].Live) break;
             }
         }
-        (dirty, built) = (false, Environment.TickCount64);
+        (dirty, hasBuilt, built) = (false, true, Environment.TickCount64);
     }
 
     T Read<T>(Func<T> query)
     {
         lock (gate)
         {
-            if (dirty && Environment.TickCount64 - built >= RebuildInterval) Rebuild();
+            if (dirty && (!hasBuilt || Environment.TickCount64 - built >= RebuildInterval)) Rebuild();
             return query();
         }
     }
